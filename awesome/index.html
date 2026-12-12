@@ -438,8 +438,11 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const LIGHT = norm([-0.35, 0.55, 0.78]);
 
 let PTS = [], HAIR = [], FIL = [], CONN = [], surfSamples = [];
+// Hand-picked 3D perches on lily petal rims. Filled while the lily geometry is
+// built and consumed by the butterfly flock (section 10).
+const lilyPerches = [];
 function clearBuffers() {
-  PTS = []; HAIR = []; FIL = []; CONN = []; surfSamples = [];
+  PTS = []; HAIR = []; FIL = []; CONN = []; surfSamples = []; lilyPerches.length = 0;
 }
 function put(arr, p, c, v, seed, flag) {
   arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag);
@@ -582,13 +585,26 @@ function addLeaf(origin, axis, az, L, wRatio = 0.14, dCol = [0.10, 0.26, 0.08], 
 // ============================================================================
 // 3. SPECIES 1: STARGAZER LILY
 // ============================================================================
-function addLilyPetal(fr, o, mode, nPts, nHair) {
+function addLilyPetal(fr, o, mode, nPts, nHair, isHero) {
   const C = {
     crimson: [0.82, 0.07, 0.27], pink: [0.95, 0.33, 0.52], pale: [1.0, 0.86, 0.91], deep: [0.46, 0.01, 0.14],
     nectar: [0.90, 0.82, 0.22], backPink: [0.80, 0.42, 0.55], backGreen: [0.66, 0.70, 0.34],
     wiltY: [0.88, 0.76, 0.26], wiltP: [0.74, 0.40, 0.50]
   };
   const S = petalSurface(o);
+
+  // Fixed perch anchors on the outer rim of hero lily petals. These use no
+  // rand() calls on purpose so the deterministic geometry stays byte-identical.
+  if (isHero && mode === 'lily') {
+    const lp = fr.pt(S.pos(0.72, 0.76));
+    const ln = fr.dir(S.inner(0.72));
+    lilyPerches.push({
+      pos: lp,
+      normal: norm([ln[0], Math.max(0.25, ln[1]), Math.max(0.35, ln[2])]),
+      occupied: false
+    });
+  }
+
   const spots = [];
   for (let i = 0; i < (mode === 'lily' ? 105 : 40); i++) {
     spots.push([0.07 + 0.62 * Math.pow(rand(), 1.25), rnd(-0.8, 0.8), rnd(0.004, 0.011) * o.L]);
@@ -659,7 +675,7 @@ function addLily(center, axis, L, opts = {}) {
       tw: rnd(-1.0, 1.0), bend: rnd(-0.18, 0.18), k: rnd(0.22, 0.4),
       ruf: rnd(0.16, 0.3), fr: rnd(16, 26), ph: rnd(0, TAU)
     };
-    addLilyPetal(fr, o, droop ? 'wilt' : 'lily', k ? n : (n * 0.8) | 0, droop ? 320 : 540);
+    addLilyPetal(fr, o, droop ? 'wilt' : 'lily', k ? n : (n * 0.8) | 0, droop ? 320 : 540, !!(opts.hero && k === 1));
   }
   if (!droop) {
     const sb = rnd(0, TAU);
@@ -729,7 +745,7 @@ function buildLilyScene() {
   addLeaf([0.55, 0.9, -0.4], [0.6, 0.6, 0.2], 0.4, 0.7);
   addLilyBud(bud.c, bud.a, bud.L);
   addLily(wilt.c, wilt.a, wilt.L, { wilt: true, n: 7500 });
-  for (const f of F) addLily(f.c, f.a, f.L, { n: 11500 });
+  for (const f of F) addLily(f.c, f.a, f.L, { n: 11500, hero: true });
   addConnections(5600, [1.0, 0.95, 0.93]);
 }
 
@@ -1520,6 +1536,309 @@ function bindBuf(o) {
   gl.enableVertexAttribArray(loc.aSF);  gl.vertexAttribPointer(loc.aSF,  2, gl.FLOAT, false, S, 36);
 }
 
+// ============================================================================
+// 10. BUTTERFLY FLOCK — lily-tinted wings over the lily tab
+// ============================================================================
+// The flock needs its own shader program: the flower shader folds geometry into
+// the bud during species transitions, which would drag the butterflies along.
+// Amber-nectar palette: the lily's own stamen accents (anther orange, nectar
+// gold, cream pollen) instead of the crimson/pink petal colours, so the flock
+// stays in the same taste but actually reads against the petals.
+const WING = {
+  core:   [0.88, 0.46, 0.12], // anther orange — dominant wing colour
+  mid:    [0.97, 0.74, 0.26], // nectar gold
+  rim:    [1.00, 0.95, 0.80], // cream pollen — wing edge & marginal dots
+  vein:   [0.52, 0.06, 0.10], // warm wine — veins & swallowtail
+  gold:   [1.00, 0.84, 0.30], // bright gold — hindwing throat & thorax
+  anther: [0.78, 0.42, 0.10]  // lily anther — antennae
+};
+
+const BVS = `
+attribute vec3 aPos, aCol;
+attribute vec2 aSF;
+uniform mat3 uR;
+uniform float uF, uAsp, uPs, uCamW, uCamY, uBias, uAlpha;
+varying vec4 vC;
+void main() {
+  vec3 q = uR * aPos;
+  float w = uCamW - q.z;
+  gl_Position = vec4(q.x * uF / uAsp, (q.y + uCamY) * uF, (-q.z * 0.15 - uBias) * w, w);
+  gl_PointSize = uPs * aSF.x * uCamW / w;
+  vC = vec4(aCol, uAlpha);
+}
+`;
+
+const bProg = gl.createProgram();
+gl.attachShader(bProg, compileShader(gl.VERTEX_SHADER, BVS));
+gl.attachShader(bProg, compileShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(bProg);
+
+const bLoc = {
+  aPos: gl.getAttribLocation(bProg, 'aPos'),
+  aCol: gl.getAttribLocation(bProg, 'aCol'),
+  aSF:  gl.getAttribLocation(bProg, 'aSF')
+};
+const bU = {};
+for (const n of ['uR', 'uF', 'uAsp', 'uPs', 'uCamW', 'uCamY', 'uBias', 'uAlpha']) {
+  bU[n] = gl.getUniformLocation(bProg, n);
+}
+
+const BFLY_FLOATS = 8; // x,y,z, r,g,b, size, pad
+const bflyBuf = gl.createBuffer();
+const N_BFLIES = 3;
+
+// Private PRNG so the flower's deterministic rand() stream is never disturbed.
+let bSeed = 246813579;
+const brand = () => { bSeed = (bSeed * 1664525 + 1013904223) >>> 0; return bSeed / 4294967296; };
+const brnd = (a, b) => a + brand() * (b - a);
+
+function buildWingTemplate() {
+  const forePts = [], hindPts = [], bodyPts = [];
+
+  // Forewing: crimson core → pink mid → blush rim, with wine veins and
+  // pale marginal dots, all lifted straight from the lily palette.
+  for (let i = 0; i < 1400; i++) {
+    const u = Math.pow(brand(), 0.75), v = brnd(-1, 1);
+    const chord = (1 - 0.55 * Math.pow(u, 1.4)) * Math.sin(Math.PI * Math.pow(u, 0.55));
+    const x = 0.03 + u * 0.34;
+    const y = v * chord * 0.16 + Math.pow(u, 1.2) * 0.11;
+    const z = Math.sin(u * Math.PI) * 0.015;
+    const dist = Math.hypot(u * 0.9, v * 0.65);
+    let col = mix3(WING.core, WING.mid, smooth(0.22, 0.66, dist));
+    col = mix3(col, WING.rim, smooth(0.64, 0.96, dist));
+    if (Math.abs(Math.sin(v * 13 + u * 4)) > 0.93 && u > 0.18) col = mix3(col, WING.vein, 0.72);
+    if (dist > 0.82 && Math.sin(v * 24) > 0.74) col = WING.rim;
+    forePts.push({ x, y, z, col, size: brnd(0.85, 1.3) });
+  }
+
+  // Hindwing: golden throat fading into pink, blush rim, wine swallowtail.
+  for (let i = 0; i < 950; i++) {
+    const u = Math.pow(brand(), 0.78), v = brnd(-1, 1);
+    const chord = Math.sin(Math.PI * Math.pow(u, 0.62)) * 0.85;
+    const x = 0.025 + u * 0.25;
+    const y = -0.06 + v * chord * 0.14 - u * 0.08;
+    const tail = (u > 0.65 && v < -0.55) ? (u - 0.65) * 0.32 : 0;
+    const dist = Math.hypot(u * 0.95, v * 0.75);
+    let col = mix3(WING.gold, WING.mid, smooth(0.10, 0.48, dist));
+    col = mix3(col, WING.core, smooth(0.48, 0.74, dist));
+    col = mix3(col, WING.rim, smooth(0.76, 0.99, dist));
+    if (tail > 0.02) col = mix3(WING.core, WING.vein, 0.5);
+    hindPts.push({ x, y: y - tail, z: -0.005, col, size: brnd(0.8, 1.2) });
+  }
+
+  // Thorax, abdomen and antennae
+  for (let i = 0; i < 200; i++) {
+    const t = brnd(-1, 1), th = brnd(0, TAU);
+    const rad = 0.022 * Math.sqrt(Math.max(0, 1 - t * t * 0.85));
+    bodyPts.push({
+      x: Math.cos(th) * rad, y: t * 0.15, z: Math.sin(th) * rad,
+      col: Math.abs(t) < 0.35 ? WING.gold : WING.core, size: 1.1
+    });
+  }
+  for (const side of [-1, 1]) for (let k = 0; k < 20; k++) {
+    const t = k / 19;
+    bodyPts.push({
+      x: side * (0.01 + t * t * 0.065), y: 0.14 + t * 0.13, z: 0.015 + t * 0.055,
+      col: t > 0.82 ? WING.rim : WING.anther, size: t > 0.82 ? 1.25 : 0.9
+    });
+  }
+
+  return { forePts, hindPts, bodyPts };
+}
+
+const WING_TPL = buildWingTemplate();
+const BFLY_POINTS = WING_TPL.forePts.length * 2 + WING_TPL.hindPts.length * 2 + WING_TPL.bodyPts.length;
+const BFLY_ARR = new Float32Array(N_BFLIES * BFLY_POINTS * BFLY_FLOATS);
+const butterflies = [];
+let flockActive = false;
+
+function clearFlock() {
+  flockActive = false;
+  butterflies.length = 0;
+  for (const s of lilyPerches) s.occupied = false;
+}
+
+function initFlock() {
+  clearFlock();
+  bSeed = 246813579;
+  for (let i = 0; i < N_BFLIES; i++) {
+    // Only the first butterfly starts on a petal so the flock is already in the
+    // air on load instead of sitting still.
+    const start = (i === 0 && lilyPerches.length) ? lilyPerches[1] : null;
+    if (start) start.occupied = true;
+    butterflies.push({
+      id: i,
+      pos: start ? [...start.pos] : [brnd(-1.2, 1.2), brnd(-0.6, 1.0), brnd(0.7, 1.3)],
+      vel: [0, 0, 0],
+      target: [brnd(-1.2, 1.2), brnd(-0.9, 1.1), brnd(0.7, 1.35)],
+      yaw: brnd(0, TAU),
+      pitch: 0.35,
+      state: start ? 'perched' : 'flying',
+      spot: start,
+      stateTimer: brnd(2.0, 5.5),
+      flapPhase: brnd(0, TAU),
+      scale: brnd(1.0, 1.28),
+      orbitBias: (i % 2 === 0 ? 1 : -1) * brnd(0.5, 1.1)
+    });
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, bflyBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, BFLY_ARR, gl.DYNAMIC_DRAW);
+  flockActive = true;
+}
+
+function updateFlock(dt, elapsed) {
+  let ptr = 0;
+
+  for (const b of butterflies) {
+    b.stateTimer -= dt;
+
+    if (b.state === 'perched') {
+      // Slow wing fanning while resting on a lily petal rim
+      b.flapPhase += dt * 2.1;
+      if (b.spot) {
+        b.pos[0] = b.spot.pos[0] + b.spot.normal[0] * 0.05;
+        b.pos[1] = b.spot.pos[1] + b.spot.normal[1] * 0.05;
+        b.pos[2] = b.spot.pos[2] + b.spot.normal[2] * 0.05;
+      }
+      // Settle with the wings roughly facing the viewer so the perch reads clearly
+      const flatYaw = Math.round(b.yaw / Math.PI) * Math.PI;
+      b.yaw += (flatYaw - b.yaw) * Math.min(1, dt * 3.0);
+      b.pitch += (0.2 - b.pitch) * Math.min(1, dt * 2.0);
+      if (b.stateTimer <= 0) {
+        if (b.spot) { b.spot.occupied = false; b.spot = null; }
+        b.state = 'flying';
+        b.stateTimer = brnd(4.0, 8.0);
+        b.target = [brnd(-1.4, 1.4), brnd(-1.6, 1.1), brnd(0.7, 1.35)];
+      }
+    } else {
+      b.flapPhase += dt * (b.state === 'approaching' ? 16.5 : 13.5);
+
+      if (b.state === 'flying' && b.stateTimer <= 0) {
+        const free = lilyPerches.filter(s => !s.occupied);
+        if (free.length > 0 && brand() < 0.62) {
+          const chosen = free[(brand() * free.length) | 0];
+          chosen.occupied = true;
+          b.spot = chosen;
+          b.state = 'approaching';
+          b.stateTimer = 7.0;
+        } else {
+          b.target = [brnd(-1.45, 1.45), brnd(-1.7, 1.15), brnd(0.7, 1.35)];
+          b.stateTimer = brnd(2.2, 4.5);
+        }
+      }
+
+      const goal = b.state === 'approaching' && b.spot ? b.spot.pos : b.target;
+      const dx = goal[0] - b.pos[0];
+      const dy = goal[1] - b.pos[1];
+      const dz = goal[2] - b.pos[2];
+      const dist = Math.hypot(dx, dy, dz) || 0.001;
+
+      if (b.state === 'approaching' && dist < 0.09) {
+        b.state = 'perched';
+        b.stateTimer = brnd(3.0, 6.0);
+      } else if (b.state === 'flying' && dist < 0.25) {
+        b.target = [
+          Math.cos(elapsed * 0.6 + b.id * 2.1) * brnd(0.9, 1.45),
+          Math.sin(elapsed * 0.5 + b.id * 1.7) * brnd(0.7, 1.35) - 0.35,
+          brnd(0.7, 1.35)
+        ];
+      }
+
+      const speed = b.state === 'approaching' ? Math.min(1.15, 0.35 + dist * 0.9) : 1.05;
+      const flutterY = Math.sin(b.flapPhase) * 0.14;
+      const desiredVx = (dx / dist) * speed + Math.cos(elapsed * 1.9 + b.id) * 0.22 * b.orbitBias;
+      const desiredVy = (dy / dist) * speed + flutterY;
+      const desiredVz = (dz / dist) * speed + Math.sin(elapsed * 1.6 + b.id) * 0.18;
+
+      b.vel[0] += (desiredVx - b.vel[0]) * Math.min(1, dt * 3.4);
+      b.vel[1] += (desiredVy - b.vel[1]) * Math.min(1, dt * 3.4);
+      b.vel[2] += (desiredVz - b.vel[2]) * Math.min(1, dt * 3.4);
+
+      b.pos[0] += b.vel[0] * dt;
+      b.pos[1] += b.vel[1] * dt;
+      b.pos[2] += b.vel[2] * dt;
+
+      const targetYaw = Math.atan2(-b.vel[0], b.vel[1]);
+      let diffYaw = targetYaw - b.yaw;
+      while (diffYaw > Math.PI) diffYaw -= TAU;
+      while (diffYaw < -Math.PI) diffYaw += TAU;
+      b.yaw += diffYaw * Math.min(1, dt * 5.0);
+      b.pitch += (0.35 - b.pitch) * Math.min(1, dt * 2.0);
+    }
+
+    const flapAngle = b.state === 'perched'
+      ? 0.10 + 0.42 * Math.pow(0.5 + 0.5 * Math.sin(b.flapPhase), 1.6)
+      : Math.sin(b.flapPhase) * 0.92;
+    const hindFlap = flapAngle * 0.88 - 0.08;
+
+    const cyaw = Math.cos(b.yaw), syaw = Math.sin(b.yaw);
+    const cp = Math.cos(b.pitch), sp = Math.sin(b.pitch);
+    const sc = b.scale;
+
+    const writePt = (lx, ly, lz, col, sz) => {
+      const sx = lx * sc, ly2 = ly * sc, lz2 = lz * sc;
+      const py = ly2 * cp - lz2 * sp;
+      const pz = ly2 * sp + lz2 * cp;
+      BFLY_ARR[ptr++] = b.pos[0] + (sx * cyaw - py * syaw);
+      BFLY_ARR[ptr++] = b.pos[1] + (sx * syaw + py * cyaw);
+      BFLY_ARR[ptr++] = b.pos[2] + pz;
+      BFLY_ARR[ptr++] = col[0];
+      BFLY_ARR[ptr++] = col[1];
+      BFLY_ARR[ptr++] = col[2];
+      BFLY_ARR[ptr++] = sz;
+      BFLY_ARR[ptr++] = 0;
+    };
+
+    const cf = Math.cos(flapAngle), sf = Math.sin(flapAngle);
+    for (let i = 0; i < WING_TPL.forePts.length; i++) {
+      const p = WING_TPL.forePts[i];
+      const rx = p.x * cf - p.z * sf;
+      const rz = p.x * sf + p.z * cf;
+      writePt(rx, p.y, rz, p.col, p.size);
+      writePt(-rx, p.y, rz, p.col, p.size);
+    }
+
+    const ch = Math.cos(hindFlap), sh = Math.sin(hindFlap);
+    for (let i = 0; i < WING_TPL.hindPts.length; i++) {
+      const p = WING_TPL.hindPts[i];
+      const rx = p.x * ch - p.z * sh;
+      const rz = p.x * sh + p.z * ch;
+      writePt(rx, p.y, rz, p.col, p.size);
+      writePt(-rx, p.y, rz, p.col, p.size);
+    }
+
+    for (let i = 0; i < WING_TPL.bodyPts.length; i++) {
+      const p = WING_TPL.bodyPts[i];
+      writePt(p.x, p.y, p.z, p.col, p.size);
+    }
+  }
+
+  return ptr;
+}
+
+function drawFlock(R, uF, uPs, camW, camY, alpha) {
+  gl.useProgram(bProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bflyBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, BFLY_ARR);
+
+  const S = BFLY_FLOATS * 4;
+  gl.enableVertexAttribArray(bLoc.aPos); gl.vertexAttribPointer(bLoc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(bLoc.aCol); gl.vertexAttribPointer(bLoc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(bLoc.aSF);  gl.vertexAttribPointer(bLoc.aSF,  2, gl.FLOAT, false, S, 24);
+
+  gl.uniformMatrix3fv(bU.uR, false, R);
+  gl.uniform1f(bU.uF, uF);
+  gl.uniform1f(bU.uAsp, cv.width / cv.height);
+  gl.uniform1f(bU.uPs, uPs);
+  gl.uniform1f(bU.uCamW, camW);
+  gl.uniform1f(bU.uCamY, camY);
+  gl.uniform1f(bU.uBias, 0.008);
+  gl.uniform1f(bU.uAlpha, alpha);
+
+  gl.drawArrays(gl.POINTS, 0, N_BFLIES * BFLY_POINTS);
+  gl.useProgram(prog);
+}
+
 const FLOWER_META = {
   lily:      { label: 'Lily · Point-Lines',           camW: 6.2, camY: 0.24, spanY: 2.15, spanX: 1.95, build: buildLilyScene },
   rose:      { label: 'Garden Rose · Point-Lines',    camW: 7.2, camY: 0.26, spanY: 2.65, spanX: 2.45, build: buildRoseScene },
@@ -1569,6 +1888,10 @@ function applyFlowerGeometry(key) {
   uploadBuf(B.hair, HAIR);
   uploadBuf(B.fil, FIL);
   uploadBuf(B.conn, CONN);
+
+  // The flock only belongs to the lily; every other species clears it.
+  if (key === 'lily') initFlock();
+  else clearFlock();
 }
 
 function transitionToFlower(key, dir = 1.0) {
@@ -2003,8 +2326,9 @@ function frameLoop(now) {
   gl.uniform1f(U.uAsp, asp);
   gl.uniform1f(U.uCamW, meta.camW);
   gl.uniform1f(U.uCamY, meta.camY);
+  const psize = Math.max(1.45, (Math.min(cv.height, cv.width * 1.2) / 900) * 2.25 * Math.sqrt(zoom.cur));
   gl.uniform1f(U.uF, baseF * zoom.cur);
-  gl.uniform1f(U.uPs, Math.max(1.45, (Math.min(cv.height, cv.width * 1.2) / 900) * 2.25 * Math.sqrt(zoom.cur)));
+  gl.uniform1f(U.uPs, psize);
   gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
   gl.uniform1f(U.uBloom, bloom.progress);
   gl.uniform1f(U.uDir, bloom.dir);
@@ -2040,6 +2364,18 @@ function frameLoop(now) {
     gl.uniform1f(U.uBias, 0.004);
     bindBuf(B.hair);
     gl.drawArrays(gl.LINES, 0, B.hair.n);
+  }
+
+  // 4. Butterfly flock — lily only, own program so the bloom unfurl cannot drag it
+  if (currentFlower === 'lily' && flockActive) {
+    const fade = smooth(0.55, 1.0, bloom.progress);
+    if (fade > 0.01) {
+      updateFlock(paused ? 0 : dt, t);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(true);
+      drawFlock(R, baseF * zoom.cur, psize, meta.camW, meta.camY, fade);
+    }
   }
 
   requestAnimationFrame(frameLoop);
