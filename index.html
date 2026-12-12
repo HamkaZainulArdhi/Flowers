@@ -56,13 +56,6 @@
     object-position: 50% 55%;
     pointer-events: none;
   }
-  .bg-veil {
-    position: fixed;
-    inset: 0;
-    z-index: 1;
-    pointer-events: none;
-    background: radial-gradient(ellipse at 50% 42%, rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0.45) 80%);
-  }
   @media (orientation: portrait) and (max-width: 600px) {
     .bg-video { object-position: 50% 60%; }
   }
@@ -419,9 +412,8 @@
 </head>
 <body>
 <video id="bgVideo" class="bg-video" autoplay muted loop playsinline preload="auto" poster="bg-poster.jpg" disablepictureinpicture aria-hidden="true" tabindex="-1">
-  <source src="motionsites-background.mp4" type="video/mp4">
+  <source src="https://ah6uwajxudwk1btr.public.blob.vercel-storage.com/proofs/motionsites-background.mp4" type="video/mp4">
 </video>
-<div class="bg-veil" aria-hidden="true"></div>
 <div id="badge">Lily &middot; Point-Lines</div>
 <canvas id="gl"></canvas>
 <nav id="ui" aria-label="Flower selector">
